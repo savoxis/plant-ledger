@@ -105,6 +105,12 @@ if (!plantsCols.includes('flagged')) {
 if (!plantsCols.includes('nickname')) {
   db.exec("ALTER TABLE plants ADD COLUMN nickname TEXT DEFAULT ''");
 }
+if (!plantsCols.includes('water_interval_days')) {
+  // NULL = automatic (learned from watering history, or a default for the
+  // care group). A number overrides it. 0 means "don't remind me" (for
+  // things like a bulb in a water vase, where watering isn't a task).
+  db.exec('ALTER TABLE plants ADD COLUMN water_interval_days INTEGER');
+}
 
 // One-time seed on first boot (empty DB only) -- decodes any embedded
 // base64 photos from seed-data.json into real files under PHOTOS_DIR.
@@ -294,6 +300,93 @@ function savedValueFor(row, seen = new Set()) {
   return parent.price_paid > 0 ? parent.price_paid : 0;
 }
 
+// ---- Watering ------------------------------------------------------
+// Watering is a log entry of type 'Watering'. Everything else (last
+// watered, how often, when it's next due) is derived from those entries,
+// so there's no second place for the truth to drift out of sync.
+//
+// Dates are plain YYYY-MM-DD strings with no timezone. The server runs in
+// UTC, so clients should send the date it is for THEM (the web UI does);
+// when none is sent the UTC date is used, which can be a day ahead of
+// Oregon in the evening.
+const WATER_DEFAULT_DAYS = { 'group-1': 6, 'group-2': 10, 'group-3': 21, special: 7, unsure: 10 };
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function utcToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+function dayNumber(date) {
+  return Date.parse(date + 'T00:00:00Z') / DAY_MS;
+}
+function addDays(date, n) {
+  return new Date((dayNumber(date) + n) * DAY_MS).toISOString().slice(0, 10);
+}
+// Returns a valid YYYY-MM-DD, or undefined when none was sent. Throws on
+// junk or a date more than a day ahead of UTC (timezone slack).
+function normalizeDate(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !DATE_RE.test(value) || isNaN(dayNumber(value)) || addDays(value, 0) !== value) {
+    throw new Error('date must be a real YYYY-MM-DD date');
+  }
+  if (dayNumber(value) > dayNumber(utcToday()) + 1) throw new Error('date cannot be in the future');
+  return value;
+}
+// Water interval override: undefined = not sent, null = back to automatic,
+// 0 = no reminders, 1-120 = every N days.
+function normalizeInterval(value) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 120) throw new Error('wateringIntervalDays must be a whole number from 0 to 120, or null');
+  return n;
+}
+
+function wateringInfo(row) {
+  const dates = db
+    .prepare("SELECT DISTINCT date FROM logs WHERE plant_id = ? AND type = 'Watering' ORDER BY date ASC")
+    .all(row.id)
+    .map((r) => r.date);
+  const lastWatered = dates.length ? dates[dates.length - 1] : null;
+
+  // Learned from how often it's actually been watered: the middle value
+  // (median) of the last few gaps, so one missed week doesn't skew it.
+  // Needs at least two gaps (three waterings); until then the care-group
+  // default is used.
+  const gaps = [];
+  for (let i = 1; i < dates.length; i++) gaps.push(dayNumber(dates[i]) - dayNumber(dates[i - 1]));
+  const recent = gaps.slice(-6).sort((a, b) => a - b);
+  let learned = null;
+  if (recent.length >= 2) {
+    const mid = Math.floor(recent.length / 2);
+    learned = recent.length % 2 ? recent[mid] : Math.round((recent[mid - 1] + recent[mid]) / 2);
+    learned = Math.max(2, Math.min(60, learned));
+  }
+
+  let interval;
+  let source;
+  if (row.water_interval_days === 0) {
+    interval = 0;
+    source = 'off';
+  } else if (row.water_interval_days > 0) {
+    interval = row.water_interval_days;
+    source = 'custom';
+  } else if (learned !== null) {
+    interval = learned;
+    source = 'learned';
+  } else {
+    interval = WATER_DEFAULT_DAYS[row.group_name] || WATER_DEFAULT_DAYS.unsure;
+    source = 'default';
+  }
+  return {
+    lastWatered,
+    wateringCount: dates.length,
+    wateringIntervalDays: interval,
+    wateringIntervalSource: source,
+    nextWaterDate: lastWatered && interval > 0 ? addDays(lastWatered, interval) : null,
+  };
+}
+
 // Flags (doesn't block) a save where notes mentions a different room
 // than the one on record -- the thing that let entries drift out of
 // sync with reality (notes saying "moved to the coffee table",
@@ -345,6 +438,7 @@ function rowToPlant(row) {
     pottedAt: row.potted_at || null,
     deletedAt: row.deleted_at || null,
     flagged: !!row.flagged,
+    ...wateringInfo(row),
     photos,
     log: logs,
   };
@@ -362,6 +456,7 @@ function applyPlantUpdate(id, changes, source) {
   if (!existing) return null;
 
   const price = normalizePrice(changes.pricePaid); // may throw -- let it propagate to the caller
+  const waterInterval = normalizeInterval(changes.wateringIntervalDays); // may throw too
 
   const next = {
     name: changes.name ?? existing.name,
@@ -377,6 +472,7 @@ function applyPlantUpdate(id, changes, source) {
     is_free: changes.isFree !== undefined ? (changes.isFree ? 1 : 0) : (price === 0 ? 1 : (existing.is_free || 0)),
     parent_id: changes.parentId !== undefined ? (changes.parentId || null) : existing.parent_id,
     flagged: changes.flagged !== undefined ? (changes.flagged ? 1 : 0) : existing.flagged,
+    water_interval_days: waterInterval !== undefined ? waterInterval : existing.water_interval_days,
   };
 
   let pottedAt = existing.potted_at;
@@ -384,11 +480,11 @@ function applyPlantUpdate(id, changes, source) {
   if (!existing.propagating && next.propagating) pottedAt = null;
 
   db.prepare(`
-    UPDATE plants SET name=?, nickname=?, room=?, group_name=?, status=?, notes=?, propagating=?, new_location=?, price_paid=?, is_free=?, parent_id=?, potted_at=?, flagged=?
+    UPDATE plants SET name=?, nickname=?, room=?, group_name=?, status=?, notes=?, propagating=?, new_location=?, price_paid=?, is_free=?, parent_id=?, potted_at=?, flagged=?, water_interval_days=?
     WHERE id=?
   `).run(
     next.name, next.nickname, next.room, next.group_name, next.status, next.notes,
-    next.propagating, next.new_location, next.price_paid, next.is_free, next.parent_id, pottedAt, next.flagged,
+    next.propagating, next.new_location, next.price_paid, next.is_free, next.parent_id, pottedAt, next.flagged, next.water_interval_days,
     id
   );
 
@@ -408,6 +504,7 @@ function applyPlantUpdate(id, changes, source) {
     ['pricePaid', existing.price_paid, next.price_paid],
     ['isFree', !!existing.is_free, !!next.is_free],
     ['parentId', existing.parent_id, next.parent_id],
+    ['wateringIntervalDays', existing.water_interval_days, next.water_interval_days],
   ];
   fieldDiffs.forEach(([field, oldV, newV]) => {
     if (String(oldV ?? '') !== String(newV ?? '')) logAudit(id, field, oldV, newV, source);
@@ -436,19 +533,21 @@ app.get('/api/plants/:id/audit', (req, res) => {
 });
 
 app.post('/api/plants', (req, res) => {
-  const { name, nickname, room, group, status, notes, propagating, newLocation, pricePaid, isFree, parentId } = req.body;
+  const { name, nickname, room, group, status, notes, propagating, newLocation, pricePaid, isFree, parentId, wateringIntervalDays } = req.body;
   if (!name || !room) return res.status(400).json({ error: 'name and room are required' });
   let price;
+  let waterInterval;
   try {
     price = normalizePrice(pricePaid);
+    waterInterval = normalizeInterval(wateringIntervalDays);
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
   const id = 'p' + crypto.randomBytes(6).toString('hex');
   db.prepare(`
-    INSERT INTO plants (id, name, nickname, room, group_name, status, notes, propagating, new_location, price_paid, is_free, parent_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, name, nickname ? String(nickname).trim() : '', room, group || 'unsure', status || 'confirmed', notes || '', propagating ? 1 : 0, newLocation || '', price ?? null, (isFree !== undefined ? !!isFree : price === 0) ? 1 : 0, parentId || null);
+    INSERT INTO plants (id, name, nickname, room, group_name, status, notes, propagating, new_location, price_paid, is_free, parent_id, water_interval_days)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, name, nickname ? String(nickname).trim() : '', room, group || 'unsure', status || 'confirmed', notes || '', propagating ? 1 : 0, newLocation || '', price ?? null, (isFree !== undefined ? !!isFree : price === 0) ? 1 : 0, parentId || null, waterInterval ?? null);
   logAudit(id, '(created)', null, name, getSource(req));
   res.json(rowToPlant(db.prepare('SELECT * FROM plants WHERE id = ?').get(id)));
 });
@@ -502,15 +601,15 @@ app.delete('/api/plants/:id/permanent', (req, res) => {
 // itself written as a new audit_log row (source 'undo') rather than
 // erasing history, so the log stays an honest append-only record of
 // what actually happened, undo included.
-const UNDOABLE_FIELDS = ['name', 'nickname', 'room', 'group', 'status', 'notes', 'propagating', 'newLocation', 'pricePaid', 'isFree', 'parentId'];
+const UNDOABLE_FIELDS = ['name', 'nickname', 'room', 'group', 'status', 'notes', 'propagating', 'newLocation', 'pricePaid', 'isFree', 'parentId', 'wateringIntervalDays'];
 const FIELD_TO_COLUMN = {
   name: 'name', nickname: 'nickname', room: 'room', group: 'group_name', status: 'status', notes: 'notes',
-  propagating: 'propagating', newLocation: 'new_location', pricePaid: 'price_paid', isFree: 'is_free', parentId: 'parent_id',
+  propagating: 'propagating', newLocation: 'new_location', pricePaid: 'price_paid', isFree: 'is_free', parentId: 'parent_id', wateringIntervalDays: 'water_interval_days',
 };
 function coerceAuditValue(field, stored) {
   if (stored === null || stored === undefined) return null;
   if (field === 'propagating' || field === 'isFree') return stored === 'true' ? 1 : 0;
-  if (field === 'pricePaid') return Number(stored);
+  if (field === 'pricePaid' || field === 'wateringIntervalDays') return Number(stored);
   return stored;
 }
 
@@ -552,7 +651,12 @@ app.post('/api/plants/:id/logs', (req, res) => {
   const plant = db.prepare('SELECT * FROM plants WHERE id = ? AND deleted_at IS NULL').get(req.params.id);
   if (!plant) return res.status(404).json({ error: 'not found' });
   const { type, note } = req.body;
-  const date = new Date().toISOString().slice(0, 10);
+  let date;
+  try {
+    date = normalizeDate(req.body.date) || utcToday(); // optional: lets a client log in its own local date
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
   db.prepare('INSERT INTO logs (plant_id, date, type, note) VALUES (?, ?, ?, ?)').run(
     req.params.id,
     date,
@@ -560,6 +664,73 @@ app.post('/api/plants/:id/logs', (req, res) => {
     note || ''
   );
   res.json(rowToPlant(db.prepare('SELECT * FROM plants WHERE id = ?').get(req.params.id)));
+});
+
+// One-tap "I watered it". Same as logging type 'Watering', with its own
+// route so the intent is obvious. Optional body: { date: 'YYYY-MM-DD',
+// note }. The date is the caller's local date; it defaults to today (UTC).
+app.post('/api/plants/:id/water', (req, res) => {
+  const plant = db.prepare('SELECT * FROM plants WHERE id = ? AND deleted_at IS NULL').get(req.params.id);
+  if (!plant) return res.status(404).json({ error: 'not found' });
+  let date;
+  try {
+    date = normalizeDate(req.body && req.body.date) || utcToday();
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  db.prepare("INSERT INTO logs (plant_id, date, type, note) VALUES (?, ?, 'Watering', ?)").run(
+    req.params.id,
+    date,
+    (req.body && req.body.note) || ''
+  );
+  res.json(rowToPlant(db.prepare('SELECT * FROM plants WHERE id = ?').get(req.params.id)));
+});
+
+// Undo for a mistaken tap: removes only the most recent Watering entry
+// (never any other kind of log entry).
+app.delete('/api/plants/:id/water/last', (req, res) => {
+  const plant = db.prepare('SELECT * FROM plants WHERE id = ? AND deleted_at IS NULL').get(req.params.id);
+  if (!plant) return res.status(404).json({ error: 'not found' });
+  const last = db.prepare("SELECT id FROM logs WHERE plant_id = ? AND type = 'Watering' ORDER BY id DESC LIMIT 1").get(req.params.id);
+  if (!last) return res.status(404).json({ error: 'no watering entry to remove' });
+  db.prepare('DELETE FROM logs WHERE id = ?').run(last.id);
+  res.json(rowToPlant(db.prepare('SELECT * FROM plants WHERE id = ?').get(req.params.id)));
+});
+
+// Everything that needs water on or before `date` (default: today, UTC;
+// pass ?date=YYYY-MM-DD for the caller's local day), most overdue first.
+// notStarted lists plants with no watering recorded yet: their timer
+// begins the first time one is logged, so they can't be "due" until then.
+// Plants set to no reminders (interval 0) appear in neither list.
+app.get('/api/watering/due', (req, res) => {
+  let date;
+  try {
+    date = normalizeDate(req.query.date) || utcToday();
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  const due = [];
+  const notStarted = [];
+  db.prepare('SELECT * FROM plants WHERE deleted_at IS NULL ORDER BY room, name').all().forEach((row) => {
+    const w = wateringInfo(row);
+    if (w.wateringIntervalSource === 'off') return;
+    const base = { id: row.id, name: row.name, nickname: row.nickname || '', room: row.room };
+    if (!w.lastWatered) {
+      notStarted.push(base);
+    } else if (w.nextWaterDate <= date) {
+      due.push({
+        ...base,
+        lastWatered: w.lastWatered,
+        daysSinceWatered: dayNumber(date) - dayNumber(w.lastWatered),
+        intervalDays: w.wateringIntervalDays,
+        intervalSource: w.wateringIntervalSource,
+        nextWaterDate: w.nextWaterDate,
+        daysOverdue: dayNumber(date) - dayNumber(w.nextWaterDate),
+      });
+    }
+  });
+  due.sort((a, b) => b.daysOverdue - a.daysOverdue || a.name.localeCompare(b.name));
+  res.json({ date, due, notStarted });
 });
 
 // Bulk operations, meant for an agent acting on several plants from one
@@ -603,7 +774,12 @@ app.post('/api/plants/bulk-logs', (req, res) => {
   const { ids, type, note } = req.body;
   if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'ids must be a non-empty array' });
   if (!type) return res.status(400).json({ error: 'type is required' });
-  const date = new Date().toISOString().slice(0, 10);
+  let date;
+  try {
+    date = normalizeDate(req.body.date) || utcToday();
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
 
   const updated = [];
   const notFound = [];
