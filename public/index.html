@@ -136,6 +136,20 @@
   .gather-item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line);}
   .gather-item:last-child{border-bottom:none;}
 
+  .water-btn{background:var(--accent-bg);color:var(--accent);border:none;border-radius:999px;font-family:'Inter',sans-serif;font-size:12px;font-weight:700;padding:8px 12px;cursor:pointer;flex-shrink:0;white-space:nowrap;}
+  .water-btn:disabled{opacity:0.55;cursor:default;}
+  .water-line{font-size:11.5px;font-weight:600;margin-top:5px;line-height:1.35;}
+  .water-line.ok{color:#1C7A4E;} .water-line.today{color:#B4790C;} .water-line.overdue{color:#B42318;}
+  .water-line.none, .water-line.off{color:var(--ink-muted);font-weight:500;font-style:italic;}
+  .hint{font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.4;}
+  .undo-link{background:none;border:none;color:var(--accent);font-weight:700;font-size:inherit;text-decoration:underline;cursor:pointer;padding:0 4px;}
+  .water-section{font-size:11px;font-weight:800;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-muted);margin:16px 0 4px;}
+  .water-undo{font-size:12.5px;background:var(--accent-bg-soft);color:var(--ink-soft);border-radius:10px;padding:9px 12px;margin-bottom:8px;}
+  @media (max-width: 480px) {
+    .water-btn{width:34px;height:34px;padding:0;font-size:15px;}
+    .water-btn .wlabel{display:none;}
+  }
+
   @media (min-width: 820px) {
     .app-shell{max-width:900px;}
     main{display:grid;grid-template-columns:repeat(2, 1fr);gap:10px;align-items:start;}
@@ -174,6 +188,7 @@
 
 <div class="util-bar">
   <a class="util-btn" href="/api/export" download>&#8595; Export</a>
+  <button class="util-btn" id="open-water">&#128167; Water<span id="water-count"></span></button>
   <button class="util-btn" id="open-trash">&#128465; Trash</button>
   <button class="util-btn" id="open-compare">&#9878; Compare</button>
   <button class="util-btn" id="open-gather">&#127866; Gather</button>
@@ -245,6 +260,15 @@
     <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-8px;">Star a plant while you're going through a watering round, then come back here to see everything at once before you gather them.</p>
     <div id="gather-list"></div>
     <button class="btn btn-secondary" id="clear-gather" style="width:100%;margin-top:12px;">Clear list</button>
+  </div>
+</div>
+
+<div class="modal-overlay" id="water-overlay">
+  <div class="modal">
+    <button class="close-x" id="close-water">&times;</button>
+    <h3>Watering</h3>
+    <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-8px;">What's due today or overdue. Tap Watered after you water one and its timer restarts. The schedule for each plant comes from how often you actually water it.</p>
+    <div id="water-list"></div>
   </div>
 </div>
 
@@ -322,6 +346,8 @@ async function render(){
     '$' + totalSpent.toFixed(2) + ' spent so far · ' + freeCount + ' free · $' + totalSaved.toFixed(2) + ' saved on free plants';
   renderFilters();
   renderList();
+  const dueNow = plants.filter(p=>{ const w = waterState(p); return w.dueIn !== null && w.dueIn <= 0; }).length;
+  document.getElementById('water-count').textContent = dueNow ? ' (' + dueNow + ')' : '';
 }
 
 function renderFilters(){
@@ -347,6 +373,67 @@ function renderGroupFilters(){
 }
 
 function escapeHtml(str){ const div = document.createElement('div'); div.textContent = str || ''; return div.innerHTML; }
+
+// ---- Watering helpers ----
+// Dates are plain YYYY-MM-DD in YOUR local day (the server runs in UTC, so
+// the browser always sends the date it is for you).
+function localToday(){
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function dayDiff(a, b){ return Math.round((Date.parse(b+'T00:00:00Z') - Date.parse(a+'T00:00:00Z')) / 86400000); }
+function plural(n, word){ return n + ' ' + word + (n === 1 ? '' : 's'); }
+function waterState(p){
+  const today = localToday();
+  const since = p.lastWatered ? Math.max(0, dayDiff(p.lastWatered, today)) : null;
+  const ago = since === null ? '' : (since === 0 ? 'Watered today' : 'Watered ' + plural(since,'day') + ' ago');
+  if(p.wateringIntervalSource === 'off') return {text: 'Reminders off' + (ago ? ' · ' + ago.toLowerCase() : ''), cls:'off', dueIn:null};
+  if(!p.lastWatered) return {text:'Not watered yet. Tap Watered to start its timer.', cls:'none', dueIn:null};
+  const dueIn = dayDiff(today, p.nextWaterDate);
+  let status, cls;
+  if(dueIn < 0){ status = 'overdue by ' + plural(-dueIn,'day'); cls = 'overdue'; }
+  else if(dueIn === 0){ status = 'water today'; cls = 'today'; }
+  else if(dueIn === 1){ status = 'due tomorrow'; cls = 'ok'; }
+  else { status = 'next in ' + dueIn + ' days'; cls = 'ok'; }
+  return {text: ago + ' · ' + status, cls, dueIn};
+}
+function waterIntervalHint(p){
+  const n = p.wateringIntervalDays;
+  if(p.wateringIntervalSource === 'custom') return 'Custom schedule. Clear the box to go back to automatic.';
+  if(p.wateringIntervalSource === 'off') return 'No reminders for this one. Clear the box to go back to automatic.';
+  if(p.wateringIntervalSource === 'learned') return 'Automatic: about every ' + n + ' days, based on how often you have watered it. Type a number to override, or 0 for no reminders.';
+  return 'Automatic: about every ' + n + ' days, a starting guess for its care group until a few waterings are logged. Type a number to override, or 0 for no reminders.';
+}
+let lastWaterAction = null;
+let undoTimer = null;
+async function markWatered(id){
+  const plant = plants.find(p=>p.id===id);
+  await api(`/plants/${id}/water`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({date: localToday()})});
+  lastWaterAction = {id, name: plant ? plant.name : 'plant'};
+  await loadPlants();
+  render();
+}
+async function undoWatered(){
+  if(!lastWaterAction) return;
+  const id = lastWaterAction.id;
+  lastWaterAction = null;
+  await api(`/plants/${id}/water/last`, {method:'DELETE'});
+  await loadPlants();
+  render();
+  if(waterOverlay.classList.contains('open')) renderWater();
+}
+function showUndoBanner(msg){
+  const el = document.getElementById('status-banner');
+  el.className = 'status-banner';
+  el.textContent = msg + ' ';
+  const b = document.createElement('button');
+  b.className = 'undo-link';
+  b.textContent = 'Undo';
+  b.onclick = async ()=>{ await undoWatered(); el.textContent = ''; el.className = 'status-banner'; };
+  el.appendChild(b);
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(()=>{ el.textContent = ''; el.className = 'status-banner'; }, 7000);
+}
 
 function renderList(){
   const query = document.getElementById('search').value.trim().toLowerCase();
@@ -398,10 +485,12 @@ function renderCard(p){
   const propBadge = p.propagating ? `<span class="badge propagating">propagating</span>` : '';
   const moveBadge = p.newLocation ? `<div class="move-badge">&#8594; moving to ${escapeHtml(p.newLocation)}</div>` : '';
   const lineageBadge = p.parentName ? `<div class="lineage-badge">&#127793; cutting from ${escapeHtml(p.parentName)}</div>` : '';
+  const ws = waterState(p);
+  const waterEditValue = p.wateringIntervalSource === 'custom' ? p.wateringIntervalDays : (p.wateringIntervalSource === 'off' ? 0 : '');
   const pottedNote = p.pottedAt ? `<div class="potted-note">Potted up ${escapeHtml(p.pottedAt.slice(0,10))}</div>` : '';
 
   const logHtml = (!p.log || p.log.length === 0)
-    ? `<div class="empty-log">No soil or fertilizer entries logged yet.</div>`
+    ? `<div class="empty-log">No care entries logged yet.</div>`
     : `<div class="log-list">${p.log.map(l=>`<div class="log-entry"><span class="log-date">${l.date}</span><span class="log-type">${l.type}</span><span>${escapeHtml(l.note||'')}</span></div>`).join('')}</div>`;
 
   const suggestion = zoneSuggestions[p.group] || '';
@@ -430,9 +519,11 @@ function renderCard(p){
           <div class="plant-name">${escapeHtml(p.name)}</div>
           ${p.nickname ? `<div class="plant-nickname">&ldquo;${escapeHtml(p.nickname)}&rdquo;</div>` : ''}
           <div class="badge-row">${groupBadge}${statusBadge}${propBadge}</div>
+          <div class="water-line ${ws.cls}">&#128167; ${escapeHtml(ws.text)}</div>
           ${moveBadge}
           ${lineageBadge}
         </div>
+        <button class="water-btn" data-id="${p.id}" aria-label="I watered ${escapeHtml(p.name)}">&#128167;<span class="wlabel"> Watered</span></button>
         <button class="flag-toggle ${p.flagged ? 'active' : ''}" data-id="${p.id}" aria-label="${p.flagged ? 'Remove from gather list' : 'Add to gather list'}">${p.flagged ? '&#9733;' : '&#9734;'}</button>
         <div class="chevron">&#8250;</div>
       </div>
@@ -454,6 +545,11 @@ function renderCard(p){
               <option value="special" ${p.group==='special'?'selected':''}>Special care (own category)</option>
               <option value="unsure" ${(!p.group||p.group==='unsure')?'selected':''}>Not sure yet</option>
             </select>
+          </div>
+          <div class="field">
+            <label>Water every (days)</label>
+            <input type="number" min="0" max="120" step="1" id="edit-water-${p.id}" value="${waterEditValue}" placeholder="Auto">
+            <div class="hint">${escapeHtml(waterIntervalHint(p))}</div>
           </div>
           <div class="field">
             <label>ID status</label>
@@ -499,9 +595,9 @@ function renderCard(p){
           ${p.newLocation ? `<button class="btn btn-secondary confirm-move" data-id="${p.id}" style="margin-top:6px;width:100%;">&#10003; Confirm — it's now in "${escapeHtml(p.newLocation)}"</button>` : ''}
         </div>
         ${logHtml}
-        ${isLogOpen ? '' : `<button class="btn btn-log" data-id="${p.id}">+ Log soil / fertilizer / repot</button>`}
+        ${isLogOpen ? '' : `<button class="btn btn-log" data-id="${p.id}">+ Log watering / soil / fertilizer / repot</button>`}
         <div class="log-form ${isLogOpen?'open':''}">
-          <select id="log-type-${p.id}"><option>Soil</option><option>Fertilizer</option><option>Repot</option><option>Other</option></select>
+          <select id="log-type-${p.id}"><option>Watering</option><option>Soil</option><option>Fertilizer</option><option>Repot</option><option>Other</option></select>
           <textarea id="log-note-${p.id}" placeholder="Optional note"></textarea>
           <button class="btn btn-primary save-log" data-id="${p.id}">Save entry</button>
         </div>
@@ -555,6 +651,18 @@ function wireCardEvents(listEl){
   listEl.querySelectorAll('.plant-head').forEach(head=>{
     head.onclick = ()=>{ const id = head.dataset.id; openCardId = openCardId === id ? null : id; renderList(); };
   });
+  listEl.querySelectorAll('.water-btn').forEach(btn=>{
+    btn.onclick = async (e)=>{
+      e.stopPropagation();
+      btn.disabled = true; // one tap = one entry, even if you double-tap
+      const id = btn.dataset.id;
+      const plant = plants.find(p=>p.id===id);
+      try{
+        await markWatered(id);
+        showUndoBanner('Logged watering for ' + (plant ? plant.name : 'plant') + '.');
+      }catch(err){ btn.disabled = false; }
+    };
+  });
   listEl.querySelectorAll('.flag-toggle').forEach(btn=>{
     btn.onclick = async (e)=>{
       e.stopPropagation();
@@ -578,6 +686,8 @@ function wireCardEvents(listEl){
       const id = btn.dataset.id;
       const name = document.getElementById('edit-name-'+id).value.trim();
       if(!name){ alert('Give it a name first.'); return; }
+      const waterRaw = document.getElementById('edit-water-'+id).value.trim();
+      if(waterRaw !== '' && (!Number.isInteger(Number(waterRaw)) || Number(waterRaw) < 0 || Number(waterRaw) > 120)){ alert('Water every: enter a whole number of days (0 for no reminders), or leave it blank for automatic.'); return; }
       const result = await api(`/plants/${id}`, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
         name,
         nickname: document.getElementById('edit-nickname-'+id).value.trim(),
@@ -586,7 +696,8 @@ function wireCardEvents(listEl){
         status: document.getElementById('edit-status-'+id).value,
         notes: document.getElementById('edit-notes-'+id).value.trim(),
         parentId: document.getElementById('edit-parent-'+id).value || null,
-        propagating: document.getElementById('edit-propagating-'+id).checked
+        propagating: document.getElementById('edit-propagating-'+id).checked,
+        wateringIntervalDays: waterRaw === '' ? null : Number(waterRaw)
       })});
       await loadPlants();
       openEditId = null;
@@ -601,7 +712,7 @@ function wireCardEvents(listEl){
       const id = btn.dataset.id;
       const type = document.getElementById('log-type-'+id).value;
       const note = document.getElementById('log-note-'+id).value.trim();
-      await api(`/plants/${id}/logs`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({type, note})});
+      await api(`/plants/${id}/logs`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({type, note, date: localToday()})});
       await loadPlants();
       openLogFormId = null;
       render();
@@ -820,6 +931,59 @@ function renderTrash(){
 document.getElementById('open-trash').onclick = openTrash;
 document.getElementById('close-trash').onclick = ()=>trashOverlay.classList.remove('open');
 trashOverlay.onclick = (e)=>{ if(e.target === trashOverlay) trashOverlay.classList.remove('open'); };
+
+const waterOverlay = document.getElementById('water-overlay');
+function renderWater(){
+  const el = document.getElementById('water-list');
+  const withState = plants.map(p=>({p, w: waterState(p)}));
+  const due = withState.filter(x=>x.w.dueIn !== null && x.w.dueIn <= 0).sort((a,b)=>a.w.dueIn - b.w.dueIn);
+  const soon = withState.filter(x=>x.w.dueIn !== null && x.w.dueIn > 0 && x.w.dueIn <= 2).sort((a,b)=>a.w.dueIn - b.w.dueIn);
+  const notStarted = withState.filter(x=>x.w.cls === 'none');
+  const row = (x, label)=>`
+    <div class="gather-item">
+      <div><strong>${escapeHtml(x.p.name)}</strong>${x.p.nickname ? ' <em style="color:var(--ink-muted);">&ldquo;' + escapeHtml(x.p.nickname) + '&rdquo;</em>' : ''}<br><span style="font-size:11px;color:var(--ink-muted);">${escapeHtml(x.p.room)}</span><br><span class="water-line ${x.w.cls}" style="margin-top:2px;display:inline-block;">${escapeHtml(x.w.cls === 'none' ? 'No watering logged yet' : x.w.text)}</span></div>
+      <button class="btn btn-secondary water-done" data-id="${x.p.id}">${label}</button>
+    </div>`;
+  let html = '';
+  if(lastWaterAction) html += `<div class="water-undo">Logged watering for ${escapeHtml(lastWaterAction.name)}. <button class="undo-link" id="water-undo-btn">Undo</button></div>`;
+  html += '<div class="water-section">Due today or overdue (' + due.length + ')</div>';
+  html += due.length ? due.map(x=>row(x,'&#128167; Watered')).join('') : '<div class="empty-log">Nothing is due. Nice.</div>';
+  if(due.length > 1) html += '<button class="btn btn-secondary" id="water-all-due" style="width:100%;margin-top:10px;">Mark all ' + due.length + ' due plants watered</button>';
+  if(soon.length) html += '<div class="water-section">Coming up in the next 2 days (' + soon.length + ')</div>' + soon.map(x=>row(x,'&#128167; Watered')).join('');
+  if(notStarted.length) html += '<div class="water-section">Timer not started (' + notStarted.length + ')</div><div style="font-size:12px;color:var(--ink-muted);margin-bottom:4px;">Tap Watered the next time you water one and its timer starts.</div>' + notStarted.map(x=>row(x,'Start timer')).join('') + (notStarted.length > 1 ? '<button class="btn btn-secondary" id="water-all-new" style="width:100%;margin-top:10px;">I just watered all ' + notStarted.length + ' of these</button>' : '');
+  el.innerHTML = html;
+  const undoBtn = document.getElementById('water-undo-btn');
+  if(undoBtn) undoBtn.onclick = undoWatered;
+  el.querySelectorAll('.water-done').forEach(btn=>{
+    btn.onclick = async ()=>{
+      btn.disabled = true;
+      try{ await markWatered(btn.dataset.id); renderWater(); }catch(err){ btn.disabled = false; }
+    };
+  });
+  const newBtn = document.getElementById('water-all-new');
+  if(newBtn) newBtn.onclick = async ()=>{
+    if(!confirm('Mark all ' + notStarted.length + ' plants without a timer as watered today? Only do this if you really just watered every one of them.')) return;
+    newBtn.disabled = true;
+    await api('/plants/bulk-logs', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids: notStarted.map(x=>x.p.id), type:'Watering', date: localToday()})});
+    lastWaterAction = null;
+    await loadPlants();
+    render();
+    renderWater();
+  };
+  const allBtn = document.getElementById('water-all-due');
+  if(allBtn) allBtn.onclick = async ()=>{
+    if(!confirm('Mark all ' + due.length + ' due plants as watered today?')) return;
+    allBtn.disabled = true;
+    await api('/plants/bulk-logs', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids: due.map(x=>x.p.id), type:'Watering', date: localToday()})});
+    lastWaterAction = null;
+    await loadPlants();
+    render();
+    renderWater();
+  };
+}
+document.getElementById('open-water').onclick = ()=>{ renderWater(); waterOverlay.classList.add('open'); };
+document.getElementById('close-water').onclick = ()=>waterOverlay.classList.remove('open');
+waterOverlay.onclick = (e)=>{ if(e.target === waterOverlay) waterOverlay.classList.remove('open'); };
 
 const gatherOverlay = document.getElementById('gather-overlay');
 function openGather(){

@@ -157,13 +157,36 @@ Only `true` if she explicitly says it's a cutting, offset, or
 otherwise being propagated/rooted (e.g. "rooting in water",
 "propagating a cutting"). Don't infer this from anything else.
 
-### Log entries — `type` is one of `Soil` / `Fertilizer` / `Repot` / `Other`
+### Log entries — `type` is one of `Watering` / `Soil` / `Fertilizer` / `Repot` / `Other`
 
-**This ledger does not track routine watering.** It's a log of
-soil/fertilizer/repot events, not a watering schedule. If she says
-"I watered the pothos today," that is not something this app logs by
-design — say so rather than silently filing it under `Other`, unless
-she explicitly asks you to log it anyway (then use `Other`).
+**Watering is tracked** (it used to not be; she asked for it). Every
+card has a 💧 Watered button that adds a `Watering` log entry. Everything
+else about watering is *derived* from those entries, so there is nothing
+else to keep in sync. These fields are read-only on a plant:
+
+- `lastWatered` — date (`YYYY-MM-DD`) of the latest `Watering` entry, or
+  `null` if none. The timer doesn't start until the first one is logged.
+- `wateringCount` — number of distinct days it's been watered.
+- `wateringIntervalDays` / `wateringIntervalSource` — how often it gets
+  watered, and where that number came from: `learned` (median of the last
+  few gaps between her waterings; needs at least 3 waterings),
+  `default` (a starting guess by care group until then: group-1 6 days,
+  group-2 10, group-3 21, special 7, unsure 10), `custom` (she set it), or
+  `off` (interval 0, no reminders).
+- `nextWaterDate` — `lastWatered` + interval, or `null`.
+
+The learned interval is how often *she* waters, which is only the plant's
+need if she waters when it actually needs it. That's why there's an
+override. Set it with `PUT {wateringIntervalDays: N}`; `0` means no
+reminders (a bulb in a water vase, a cutting rooting in a glass); `null`
+goes back to automatic. It's audited and undoable like other fields.
+
+Log watering with `POST /api/plants/:id/water` (or `bulk-logs` with
+`type: "Watering"` for several). **Send `date` as her local day**
+(`YYYY-MM-DD`); the server runs in UTC, so omitting it can be a day ahead
+of Oregon in the evening. If she says "I watered the pothos today," log
+it. A mistaken tap is undone with `DELETE /api/plants/:id/water/last`,
+which only ever removes a `Watering` entry.
 
 ### Photos
 
@@ -191,7 +214,7 @@ own; the old room's photo doesn't automatically follow.
 |---|---|---|---|
 | GET | `/api/health` | — | no auth required |
 | GET | `/api/plants` | — | full list, use this to answer questions about her collection. Excludes trashed plants. |
-| POST | `/api/plants` | `{name, nickname, room, group, status, notes, propagating, pricePaid, isFree, parentId}` | `name` and `room` required, everything else optional (defaults: `group: "unsure"`, `status: "confirmed"`, `pricePaid: null`) |
+| POST | `/api/plants` | `{name, nickname, room, group, status, notes, propagating, pricePaid, isFree, parentId, wateringIntervalDays}` | `name` and `room` required, everything else optional (defaults: `group: "unsure"`, `status: "confirmed"`, `pricePaid: null`) |
 | PUT | `/api/plants/:id` | any subset of the same fields, plus `flagged` (gather-list toggle, PUT-only — can't be set on create) | partial update, only send what's changing. Response may include a `warning` string (see Data integrity below) — surface it to her, don't just discard it. |
 | DELETE | `/api/plants/:id` | — | soft delete (moves to trash, recoverable for 30 days) — still confirm with her first |
 | POST | `/api/plants/:id/restore` | — | takes a plant out of the trash |
@@ -199,7 +222,10 @@ own; the old room's photo doesn't automatically follow.
 | GET | `/api/plants/trash` | — | list of trashed plants |
 | GET | `/api/plants/:id/audit` | — | field-level change history for one plant: `{field, oldValue, newValue, source, at}` per entry, newest first |
 | POST | `/api/plants/:id/undo` | `{count}` (optional, default 1) | reverts the most recent `count` field changes (not deletes — use restore; not photos — add/remove them directly) |
-| POST | `/api/plants/:id/logs` | `{type, note}` | date is set server-side to today |
+| POST | `/api/plants/:id/logs` | `{type, note, date}` | `date` (`YYYY-MM-DD`) is optional and defaults to today in UTC; send her local day |
+| POST | `/api/plants/:id/water` | `{date, note}` (both optional) | logs a `Watering` entry; returns the plant with updated `lastWatered` / `nextWaterDate` |
+| DELETE | `/api/plants/:id/water/last` | — | removes only the most recent `Watering` entry (undo for a mistaken tap); 404 if none |
+| GET | `/api/watering/due` | `?date=YYYY-MM-DD` (optional) | `{date, due: [...], notStarted: [...]}`; `due` is plants due on or before that day, most overdue first; `notStarted` is plants with no watering logged yet (their timer hasn't begun). Plants with reminders off are in neither. |
 | POST | `/api/plants/:id/photos` | multipart, field name `photo` | adds one photo; call once per file for multiple |
 | DELETE | `/api/plants/:id/photos/:photoId` | — | removes one specific photo by its numeric id (from the `photos` array) |
 | GET | `/api/rooms/photos` | — | `{roomName: url}` map of every room that currently has a photo set. Rooms with none are simply absent from the object — no `null` entries. |
@@ -208,7 +234,7 @@ own; the old room's photo doesn't automatically follow.
 | GET | `/api/export` | — | full JSON snapshot, useful if she asks "what do I have" in bulk |
 | GET | `/api/claude-snapshot` | — | everything `/api/plants` has, plus every photo embedded as a base64 data URI in one response. Use this specifically when you need to actually *see* her plants (identifying something from a photo, checking on a plant's visible condition) — it's heavier, so don't use it for plain text questions `/api/plants` already answers. |
 | POST | `/api/plants/bulk-update` | `{ids: [...], changes: {...same fields as PUT...}}` | applies the same partial update to every id; returns `{updated, notFound}`. Resolve names to ids via `/api/plants` first — never fuzzy-match names server-side or here. |
-| POST | `/api/plants/bulk-logs` | `{ids: [...], type, note}` | adds the same log entry to every id; returns `{updated, notFound}` |
+| POST | `/api/plants/bulk-logs` | `{ids: [...], type, note, date}` | adds the same log entry to every id (`date` optional, as above); returns `{updated, notFound}`. With `type: "Watering"` it's "I watered all of these". |
 | POST | `/api/plants/confirm-moves` | `{ids: [...]}` (optional) | applies every listed plant's pending `newLocation` as its actual `room` and logs the move — same as the UI's "Confirm move" button, just for many at once. Omit `ids` to apply to every plant that currently has a pending move. |
 
 There's deliberately no bulk delete. Removing a plant is one call per
